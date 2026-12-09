@@ -69,9 +69,35 @@ Bluetooth trainer / power meter ──watts──▶ once a second: engine.push(
 | `PEAK_TEST` | Five 5-second all-out sprints, 2 min apart | Next sprint in / the sprint's 5 s / FTP test in | By itself 2 min after the 5th sprint, or the button |
 | `TP_TEST` | Ride above FTP until you can't; rest and go again as often as you like | FTP test time | **I'm done** |
 
-The FTP is the engine's `tp`. It's applied nowhere: the app only shows it. **Save ride (.json)** keeps the power
-samples and the times of each `next()` (`wmsig_marks`). Uploading a ride to Xert (`POST /oauth/v2/upload` with
-`wmsig=true`) needs a FIT file and isn't part of this app.
+The FTP is the engine's `tp`. Nothing changes in Xert unless the rider saves the ride (below).
+
+### Save to Xert
+
+At the end, **Save to Xert** asks for the rider's Xert username and password and sends the ride to their account:
+
+1. The page builds a FIT file of the ride in the browser (one record a second: timestamp and power, plus the lap,
+   session and activity messages).
+2. It posts the file, the username and password, and the test's phase changes to the local server (`POST /api/save`).
+3. `server.mjs` signs the rider in (`grant_type=password`) with the **app client** from `.env`. Then it uploads the
+   file with `POST /oauth/v2/upload`, with `wmsig=true`, `wmsig_marks` (the times of each `next()`, on the FIT
+   records' clock), `wmsig_signature` (what the app showed), and `wmsig_apply` (the rider's "update my fitness
+   signature" checkbox). It waits briefly for the analysis and returns the activity's link.
+4. Xert names the ride "What's My Signature Test" and works the test out again from the file itself. If the rider
+   ticked the box, Xert sets their fitness signature from its own result.
+
+The password is used for that one sign-in and is never stored or logged. The rider's token is dropped after the upload.
+
+**Setting it up:** Xert allows a password sign-in only for an app client that **has a secret**. That's why it goes
+through `server.mjs` and can't happen in the browser alone, so you need `npm start`. Ask Xert for such a client, with
+the scopes `activities:write` (upload) and `fitness:write` (needed for `wmsig_apply`), and add it to `.env`:
+
+```
+XERT_APP_CLIENT_ID=...
+XERT_APP_CLIENT_SECRET=...
+```
+
+Without it, the button explains what's missing. Only rides from a real trainer or power meter can be saved. Simulated
+and demo rides can't, so made-up numbers never reach a real account.
 
 ### What the Strongman shows
 
@@ -88,7 +114,7 @@ samples and the times of each `next()` (`wmsig_marks`). Uploading a ride to Xert
 | File | What it is |
 | --- | --- |
 | `index.html` | The whole app: screens, striker SVG, Bluetooth, engine, simulated rider, demo |
-| `server.mjs` | Optional local server: serves `index.html`, makes tokens from `.env` (no dependencies) |
+| `server.mjs` | Local server: serves `index.html`, makes engine tokens from `.env`, and does Save to Xert (no dependencies) |
 | `.env.example` | Template for your developer key |
 
 ### Developer options (URL parameters)
@@ -106,6 +132,8 @@ origins** only. So to put it on a public website:
 - Don't ship a developer key. A developer key belongs to one Xert account, so anyone using the page would get a token
   for that account. Use the documented browser login instead (authorization code + PKCE, a public client with no
   secret), so each rider signs in with their own account. See the Partner SDK docs.
+- Riders shouldn't type their Xert password into a third-party site. For a hosted version, replace Save to Xert's
+  password prompt with that same PKCE sign-in.
 
 ## Troubleshooting
 
@@ -114,4 +142,8 @@ origins** only. So to put it on a public website:
 - **The trainer isn't in the list:** stop other apps (Zwift, the trainer's own app) holding the connection. Many
   trainers accept only one at a time.
 - **"Xert did not accept that key":** check the key and secret, or create a new key.
+- **Save to Xert says the app client is missing:** add `XERT_APP_CLIENT_ID` and `XERT_APP_CLIENT_SECRET` to `.env`
+  and restart `npm start`.
+- **"That username and password were not accepted":** riders who sign in to Xert with Google, Apple or Strava may
+  have no Xert password. They can set one in Xert first.
 - **Demo won't load:** open the page from `localhost` (Xert's CORS allows it), not from a `file://` URL.

@@ -128,6 +128,7 @@ dialog .chk{display:flex;gap:8px;align-items:center;font-weight:500}
 @keyframes pop{0%{transform:scale(.2);opacity:0}60%{opacity:1}100%{transform:scale(1)}}
 #resNote{max-width:46ch;color:var(--ink2);margin:0}
 #resMore{font:400 18px/1.2 Bungee,sans-serif;color:var(--gold);margin:0}
+#saveMsg{min-height:22px;margin:0;color:var(--hot);font-weight:600}#saveMsg a{color:var(--gold)}
 #confetti{position:fixed;inset:0;pointer-events:none;z-index:6;width:100%;height:100%}
 @media (prefers-reduced-motion: reduce){.ringing #bell,.ringing #rays,#arrow,.dev.pulse{animation:none}.pop #resPop{animation:none}}
 </style>
@@ -248,13 +249,28 @@ dialog .chk{display:flex;gap:8px;align-items:center;font-weight:500}
     </svg>
     <p id="resMore"></p>
     <p id="resNote"></p>
+    <p id="saveMsg" aria-live="polite"></p>
     <div class="ctrls">
       <button class="btn go" id="againBtn">Test again</button>
-      <button class="btn" id="saveBtn">Save ride (.json)</button>
+      <button class="btn" id="saveBtn">Save to Xert</button>
     </div>
   </div>
 </section>
 <canvas id="confetti" hidden></canvas>
+
+<!-- ======================= SAVE TO XERT ======================= -->
+<dialog id="saveDlg">
+  <form method="dialog" id="saveForm">
+    <h2>Save to Xert</h2>
+    <p>Sign in with your Xert account and the ride goes straight to it. Your password is used once to sign in and is never stored.</p>
+    <label for="sUser">Username or email</label><input id="sUser" type="text" autocomplete="username" spellcheck="false" required>
+    <label for="sPass">Password</label><input id="sPass" type="password" autocomplete="current-password" required>
+    <label class="chk"><input type="checkbox" id="sApply"> Update my fitness signature in Xert with this result</label>
+    <p id="sNote"></p>
+    <p id="sMsg" style="color:var(--hot)"></p>
+    <div class="row"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn go" id="sSave" type="submit" value="save">Save</button></div>
+  </form>
+</dialog>
 
 <!-- ======================= SETTINGS ======================= -->
 <dialog id="keyDlg">
@@ -728,15 +744,78 @@ function confetti() {
   };
   requestAnimationFrame(step);
 }
-$('againBtn').onclick = () => { $('result').hidden = true; $('connect').hidden = false; run = null; resetRideScreen(); loadRemembered(); };
+$('againBtn').onclick = () => { $('result').hidden = true; $('saveMsg').textContent = ''; $('connect').hidden = false; run = null; resetRideScreen(); loadRemembered(); };
+// ---------- Save to Xert: the ride as a FIT file, uploaded to the rider's account ----------
+// The rider signs in with username and password. Xert gives that kind of login only to an app client with a secret, so
+// the local server does it (POST /api/save, with the app client in .env) and uploads the file with the test's marks;
+// the password goes no further than that one sign-in.
 $('saveBtn').onclick = () => {
   const R = run; if (!R) return;
-  const ride = { app: 'Xert FTP Strongman', device: R.src.name, started: new Date(R.started).toISOString(), result: R.result,
-    // next() times in Unix seconds on the clock of the samples (power[i] is second i after `started`), as Xert's upload asks
-    wmsig_marks: R.marks.map((t) => Math.round(R.started / 1000) + t), power: R.power };
-  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(ride)], { type: 'application/json' }));
-  a.download = `ftp-strongman-${ride.started.slice(0, 16).replace(/[:T]/g, '-')}.json`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  if (R.src.kind !== 'ble') { $('saveMsg').textContent = 'Only rides on a real trainer or power meter can be saved to Xert.'; return; }
+  if (R.saved) { $('saveMsg').innerHTML = ''; savedLink(R.saved); return; }
+  const res = R.result || {};
+  $('sApply').checked = !!(res.ftp && res.tpSuccess && !res.ppSkipped);
+  $('sApply').disabled = !res.ftp;
+  $('sNote').textContent = res.ftp ? `Xert works the test out again from the ride and, if you tick the box, sets your signature from it (FTP about ${Math.round(res.ftp)} W).` : 'This ride has no FTP result, so only the ride is saved.';
+  $('sMsg').textContent = ''; $('sPass').value = ''; $('sSave').disabled = false;
+  $('saveDlg').showModal();
 };
+$('saveForm').addEventListener('submit', async (e) => {
+  if (e.submitter?.value !== 'save') return;
+  e.preventDefault();
+  const R = run, res = R.result || {}, startSec = Math.round(R.started / 1000);
+  $('sSave').disabled = true; $('sMsg').textContent = 'Saving…';
+  const signature = res.ftp && res.pp && res.hie != null ? { pp: Math.round(res.pp), ftp: Math.round(res.ftp), hie: Math.round(res.hie * 100) / 100, ...(res.ltp > 0 && res.ltp < res.ftp ? { ltp: Math.round(res.ltp) } : {}) } : null;
+  try {
+    const r = await fetch('/api/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+      username: $('sUser').value.trim(), password: $('sPass').value,
+      fit: toBase64(rideFit(R.power, startSec)),
+      // next() times on the FIT records' clock: sample i is at startSec + i, and a mark applies after the sample at it
+      marks: R.marks.map((t) => startSec + t).slice(0, 8), apply: $('sApply').checked && !$('sApply').disabled, signature,
+    }) });
+    $('sPass').value = '';
+    const j = await r.json().catch(() => ({}));
+    if (r.status === 404 || j.error === 'no_app') throw new Error('Saving to Xert needs the app client in .env and npm start: see the README.');
+    if (!r.ok) throw new Error(j.message || `Xert answered ${r.status}.`);
+    R.saved = j; $('saveDlg').close(); $('saveMsg').textContent = ''; savedLink(j);
+  } catch (err) { $('sMsg').textContent = err.message; $('sSave').disabled = false; }
+});
+function savedLink(j) {
+  const m = $('saveMsg'); m.textContent = j.status === 'duplicate' ? 'Xert already had this ride. ' : j.status === 'failed' ? `Xert couldn't use the ride: ${j.message || 'failed'}. ` : 'Saved to Xert! ';
+  if (j.url && j.status !== 'failed') { const a = document.createElement('a'); a.href = j.url; a.target = '_blank'; a.rel = 'noopener'; a.textContent = j.status === 'processing' ? 'It\'s being analysed: open it' : 'Open it in Xert'; m.append(a); }
+}
+const toBase64 = (bytes) => { let s = ''; for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return btoa(s); };
+
+// A FIT activity file: file_id, timer start, one record a second (timestamp, power), timer stop, lap, session, activity.
+function rideFit(power, startSec) {
+  const FIT_EPOCH = 631065600, t0 = startSec - FIT_EPOCH, n = power.length, end = t0 + Math.max(0, n - 1), out = [];
+  const u8 = (v) => out.push(v & 255), u16 = (v) => { u8(v); u8(v >>> 8); }, u32 = (v) => { u16(v & 0xffff); u16(v >>> 16); };
+  const put = { 0x00: u8, 0x02: u8, 0x84: u16, 0x86: u32, 0x8c: u32 }, SIZE = { 0x00: 1, 0x02: 1, 0x84: 2, 0x86: 4, 0x8c: 4 };
+  const defs = {};
+  const define = (local, global, fields) => { defs[local] = fields; u8(0x40 | local); u8(0); u8(0); u16(global); u8(fields.length); for (const [num, type] of fields) { u8(num); u8(SIZE[type]); u8(type); } };
+  const data = (local, values) => { u8(local); defs[local].forEach(([, type], i) => put[type](values[i])); };
+  const ms = (n - 1) * 1000, watts = power.filter((p) => p > 0), avg = watts.length ? Math.round(power.reduce((a, b) => a + b, 0) / n) : 0;
+  define(0, 0, [[0, 0x00], [1, 0x84], [2, 0x84], [3, 0x8c], [4, 0x86]]); data(0, [4, 255, 0, 20241209, t0]); // file_id: activity, development
+  define(1, 21, [[253, 0x86], [0, 0x00], [1, 0x00]]); data(1, [t0, 0, 0]); // event: timer start
+  define(2, 20, [[253, 0x86], [7, 0x84]]); power.forEach((p, i) => data(2, [t0 + i, Math.max(0, Math.min(65534, Math.round(p)))])); // record
+  data(1, [end, 0, 4]); // event: timer stop all
+  define(3, 19, [[253, 0x86], [2, 0x86], [7, 0x86], [8, 0x86], [0, 0x00], [1, 0x00], [19, 0x84], [20, 0x84]]); data(3, [end, t0, ms, ms, 9, 1, avg, Math.max(0, ...power)]); // lap
+  define(4, 18, [[253, 0x86], [2, 0x86], [7, 0x86], [8, 0x86], [5, 0x00], [6, 0x00], [0, 0x00], [1, 0x00], [20, 0x84], [21, 0x84], [26, 0x84]]);
+  data(4, [end, t0, ms, ms, 2, 6, 8, 1, avg, Math.max(0, ...power), 1]); // session: cycling, indoor
+  const tzOffset = -new Date(startSec * 1000).getTimezoneOffset() * 60;
+  define(5, 34, [[253, 0x86], [0, 0x86], [1, 0x84], [2, 0x00], [3, 0x00], [4, 0x00], [5, 0x86]]); data(5, [end, ms, 1, 0, 26, 1, end + tzOffset]); // activity
+  const body = Uint8Array.from(out), head = new Uint8Array(14), dv = new DataView(head.buffer);
+  head[0] = 14; head[1] = 0x10; dv.setUint16(2, 2132, true); dv.setUint32(4, body.length, true); head.set([46, 70, 73, 84], 8); dv.setUint16(12, fitCrc(head.subarray(0, 12)), true);
+  const file = new Uint8Array(14 + body.length + 2); file.set(head); file.set(body, 14);
+  new DataView(file.buffer).setUint16(14 + body.length, fitCrc(file.subarray(0, 14 + body.length)), true);
+  return file;
+}
+function fitCrc(bytes) {
+  const T = [0x0000, 0xcc01, 0xd801, 0x1400, 0xf001, 0x3c00, 0x2800, 0xe401, 0xa001, 0x6c00, 0x7800, 0xb401, 0x5000, 0x9c01, 0x8801, 0x4400];
+  let crc = 0;
+  for (const b of bytes) { let t = T[crc & 0xf]; crc = (crc >> 4) & 0x0fff; crc = crc ^ t ^ T[b & 0xf]; t = T[crc & 0xf]; crc = (crc >> 4) & 0x0fff; crc = crc ^ t ^ T[(b >> 4) & 0xf]; }
+  return crc;
+}
 function resetRideScreen() {
   $('gTitle').textContent = 'Test your FTP'; $('gText').textContent = 'Pick your trainer to begin.'; $('gClock').hidden = true;
   $('ftpVal').textContent = '—'; $('ppVal').textContent = '—'; $('actBtn').hidden = true; $('ringNum').textContent = '—';
