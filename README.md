@@ -8,6 +8,11 @@ limit the bell rings and your FTP climbs. At the end you get a big **"Your FTP i
 It's one HTML page (`index.html`) with no build step. Xert's real-time engine, from the public
 [Partner SDK](https://www.xertonline.com/API.html), does the maths.
 
+[![A one-minute sample run of FTP Strongman](samples/strongman-demo.jpg)](samples/strongman-demo.mp4)
+
+*A one-minute sample run with the simulated rider at speed: the warm-up, the sprints and the result
+([samples/strongman-demo.mp4](samples/strongman-demo.mp4)).*
+
 ## Quick start
 
 You need **Node 18+** and **Chrome or Edge** (Web Bluetooth). Chrome on Android works too; Safari and Firefox have no
