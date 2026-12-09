@@ -1,0 +1,777 @@
+<!DOCTYPE html>
+<!--
+  Xert FTP Strongman: Xert's What's My Signature test as a fairground strongman game.
+  One page, no build step. See README.md for how to run it and how it gets Xert's engine.
+
+  Flow: pick a device (Bluetooth trainer / power meter, a simulated rider, or a recorded demo) -> recording starts at once
+  and the engine (WmsigEngine from Xert's partner SDK) guides the rider through the test -> at the end (or Stop) the
+  result screen shows "Your FTP is".
+
+  The striker:
+    Sprints (PEAK_TEST, or any second the engine says `sprinting`): the pad drops, the riser climbs with the 1 s power.
+      The bell sits at the best power before that sprint, so beating it (pp rises) rings the bell and the ring shows PP.
+    FTP test (TP_TEST): the pad glows as the 5 s power goes above the FTP in the ring; the riser climbs with f
+      (fatigue, 0..1). Inside the ring (f >= 0.9) the ring flashes; at f = 1 (HIE spent, `raises` going up) it hits the
+      bell and the ring's FTP climbs. The bell rings again each time the rider comes back up from below.
+
+  No keys live in this file. The engine is loaded with a token from (1) the optional local server (server.mjs, key in
+  .env), or (2) a developer key typed into the settings dialog (kept in this browser only).
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Xert FTP Strongman</title>
+<meta name="description" content="Test your FTP as a fairground strongman game: connect a Bluetooth trainer or power meter and ring the bell.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Bungee&family=Bungee+Shade&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#170d14;--panel:#24141f;--line:#43293a;--ink:#f8eee8;--ink2:#cdb7be;--muted:#957d86;
+  --red:#d7263d;--red2:#8f1527;--gold:#ffc23a;--gold2:#a86c00;--hot:#ffe08a;--teal:#22b8a6;--teal2:#0d6f64;
+  --safe-b:env(safe-area-inset-bottom,0px);--safe-t:env(safe-area-inset-top,0px)}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:radial-gradient(120% 80% at 50% 0%,#3d1631 0%,#1a0b16 55%,#10060d 100%) fixed var(--bg);color:var(--ink);
+  font:16px/1.45 Inter,system-ui,sans-serif;overflow:hidden;-webkit-tap-highlight-color:transparent}
+button,input{font:inherit;color:inherit}
+button{cursor:pointer}
+button:focus-visible,input:focus-visible{outline:3px solid var(--gold);outline-offset:3px}
+[hidden]{display:none!important}
+.chunky{font-family:Bungee,Inter,sans-serif;font-weight:400;letter-spacing:.01em}
+
+/* ---------- ride screen: the striker, guidance banner on top, FTP / PP and controls at the bottom ---------- */
+#ride{position:fixed;inset:0;display:grid;grid-template-rows:auto minmax(0,1fr) auto}
+#banner{padding:calc(10px + var(--safe-t)) 16px 6px;text-align:center;pointer-events:none}
+#gTitle{font:400 clamp(22px,4.6vw,34px)/1.05 Bungee,sans-serif;color:var(--gold);text-shadow:0 3px 0 #000a;margin:0}
+#gText{margin:4px auto 0;max-width:46ch;color:#f1dfe4;font-size:clamp(14px,2.2vw,16px);text-wrap:balance}
+#gClock{margin-top:6px}
+#gTimerLbl{display:block;font-size:12px;font-weight:700;letter-spacing:.08em;color:var(--teal);text-transform:uppercase}
+#gTimer{font:400 clamp(28px,6.4vw,46px)/1 Bungee,sans-serif;color:#fff;font-variant-numeric:tabular-nums}
+#gTimer.go{color:var(--gold);animation:beat .6s ease-in-out infinite}
+@keyframes beat{50%{transform:scale(1.12)}}
+#stage{position:relative;display:flex;justify-content:center;align-items:stretch}
+#striker{height:100%;width:100%;display:block}
+#bottom{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:10px 18px;
+  padding:10px 16px calc(12px + var(--safe-b));background:linear-gradient(#0000,#0b0409cc 30%)}
+.stats{display:flex;gap:14px}
+.stat{min-width:118px;text-align:center;padding:6px 14px 8px;border-radius:14px;background:#0e050bcc;border:2px solid var(--line)}
+.stat b{display:block;font:400 30px/1 Bungee,sans-serif;font-variant-numeric:tabular-nums}
+.stat span{font-size:12px;font-weight:700;letter-spacing:.06em;color:var(--ink2)}
+#ftpStat b{color:var(--teal)}#ppStat b{color:var(--gold)}
+.ctrls{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.btn{min-height:46px;padding:8px 16px;border-radius:12px;border:2px solid var(--line);background:var(--panel);font-weight:600}
+.btn.go{background:var(--gold);border-color:var(--gold2);color:#2a1300;font-family:Bungee,sans-serif;font-weight:400;box-shadow:0 4px 0 var(--gold2)}
+.btn.go:active{transform:translateY(3px);box-shadow:0 1px 0 var(--gold2)}
+.btn.stop{background:var(--red);border-color:var(--red2);color:#fff}
+#lost{position:absolute;left:50%;top:8px;transform:translateX(-50%);background:var(--red);color:#fff;padding:6px 14px;border-radius:20px;font-weight:600;font-size:14px}
+
+/* striker animation */
+#bell,#rays{transform-box:view-box;transform-origin:180px 46px}
+#ding{transform-box:view-box;transform-origin:180px 30px;opacity:0}
+.ringing #bell{animation:swing 1.1s ease-out}
+.ringing #rays{animation:burst .9s ease-out}
+.ringing #ding{animation:dingtxt 1.1s ease-out}
+@keyframes swing{0%{transform:rotate(0)}8%{transform:rotate(15deg)}22%{transform:rotate(-12deg)}38%{transform:rotate(8deg)}54%{transform:rotate(-5deg)}70%{transform:rotate(2deg)}100%{transform:rotate(0)}}
+@keyframes burst{0%{opacity:0;transform:scale(.5)}15%{opacity:1}100%{opacity:0;transform:scale(1.5)}}
+@keyframes dingtxt{0%{opacity:0;transform:translateY(8px) scale(.6)}15%{opacity:1;transform:translateY(0) scale(1.1)}70%{opacity:1}100%{opacity:0;transform:translateY(-10px) scale(1)}}
+
+/* ---------- connect screen ---------- */
+.screen{position:fixed;inset:0;overflow:auto;z-index:5;background:radial-gradient(120% 80% at 50% 0%,#46183a 0%,#1a0b16 55%,#10060d 100%)}
+.wrap{max-width:900px;margin:0 auto;padding:calc(24px + var(--safe-t)) 18px calc(28px + var(--safe-b))}
+.logo{text-align:center;margin:0}
+.logo small{display:block;font:600 14px/1 Inter,sans-serif;letter-spacing:.3em;color:var(--teal);margin-bottom:8px}
+.logo span{display:block;font:400 clamp(40px,9vw,84px)/.95 'Bungee Shade',Bungee,sans-serif;color:var(--gold)}
+.tag{text-align:center;font:400 clamp(18px,3.4vw,26px)/1.1 Bungee,sans-serif;color:#fff;margin:14px 0 4px}
+.sub{text-align:center;color:var(--ink2);margin:0 auto 22px;max-width:52ch}
+.pick{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 18px;align-items:start}
+#arrow{width:92px;height:92px;margin-top:6px;animation:nudge 1s ease-in-out infinite;filter:drop-shadow(0 0 14px #ffc23a99)}
+@keyframes nudge{0%,100%{transform:translateX(0) scale(1)}50%{transform:translateX(16px) scale(1.08)}}
+.devices{display:grid;gap:14px}
+.dev{display:flex;align-items:center;gap:16px;width:100%;text-align:left;padding:16px 20px;border-radius:18px;border:3px solid #000;
+  background:var(--red);color:#fff;box-shadow:0 7px 0 #000,inset 0 3px 0 #ffffff40;transition:transform .08s}
+.dev:active{transform:translateY(5px);box-shadow:0 2px 0 #000,inset 0 3px 0 #ffffff40}
+.dev .nm{font:400 clamp(22px,4.4vw,34px)/1.05 Bungee,sans-serif;text-shadow:0 3px 0 #0006;overflow-wrap:anywhere}
+.dev .ds{display:block;font:500 14px/1.35 Inter,sans-serif;opacity:.9;margin-top:4px;text-shadow:none}
+.dev .ic{flex:none;width:52px;height:52px;border-radius:50%;background:#0003;display:grid;place-items:center}
+.dev.gold{background:var(--gold);color:#2a1300}.dev.gold .nm{text-shadow:0 3px 0 #fff6}
+.dev.teal{background:var(--teal);color:#032521}.dev.teal .nm{text-shadow:0 3px 0 #fff5}
+.dev.plain{background:#3a2232}
+.dev:disabled{opacity:.45;cursor:default;transform:none}
+.dev.pulse{animation:glow 1.2s ease-in-out infinite}
+@keyframes glow{50%{box-shadow:0 7px 0 #000,0 0 0 6px #ffc23a66,inset 0 3px 0 #ffffff40}}
+#connMsg{min-height:24px;text-align:center;color:var(--hot);font-weight:600;margin:18px 0 0}
+.engine{margin:22px auto 0;max-width:640px;display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;justify-content:center;
+  padding:10px 14px;border-radius:14px;background:#0e050b99;border:1px solid var(--line);font-size:14px;color:var(--ink2)}
+.engine i{width:10px;height:10px;border-radius:50%;background:var(--muted);flex:none}
+.engine.ok i{background:#3ddc84}.engine.bad i{background:var(--red)}
+.link{background:none;border:0;color:var(--gold);text-decoration:underline;padding:4px;font-weight:600}
+@media(max-width:620px){.pick{grid-template-columns:minmax(0,1fr)}#arrow{width:64px;height:64px;margin:0 auto;transform:rotate(90deg);animation:nudgeDown 1s ease-in-out infinite}
+  @keyframes nudgeDown{0%,100%{transform:rotate(90deg) translateX(0)}50%{transform:rotate(90deg) translateX(12px)}}}
+
+/* settings dialog */
+dialog{background:var(--panel);color:var(--ink);border:2px solid var(--line);border-radius:16px;padding:20px;max-width:min(520px,92vw)}
+dialog::backdrop{background:#000a}
+dialog h2{font:400 22px/1.1 Bungee,sans-serif;color:var(--gold);margin:0 0 8px}
+dialog p{color:var(--ink2);font-size:14px;margin:6px 0 12px}
+dialog label{display:block;font-size:14px;font-weight:600;margin:10px 0 4px}
+dialog input[type=text],dialog input[type=password],dialog input[type=url]{width:100%;font-size:16px;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:#120810}
+dialog .row{display:flex;gap:10px;justify-content:flex-end;margin-top:16px;flex-wrap:wrap}
+dialog .chk{display:flex;gap:8px;align-items:center;font-weight:500}
+
+/* ---------- result ---------- */
+#result{display:grid;place-items:center;text-align:center}
+#result .wrap{display:grid;justify-items:center;gap:10px}
+#resSvg{width:min(78vw,440px);height:auto;overflow:visible}
+#resNum{font-family:Bungee,sans-serif}
+#resPop{transform-box:fill-box;transform-origin:center}
+.pop #resPop{animation:pop .9s cubic-bezier(.2,1.6,.4,1) both}
+@keyframes pop{0%{transform:scale(.2);opacity:0}60%{opacity:1}100%{transform:scale(1)}}
+#resNote{max-width:46ch;color:var(--ink2);margin:0}
+#resMore{font:400 18px/1.2 Bungee,sans-serif;color:var(--gold);margin:0}
+#confetti{position:fixed;inset:0;pointer-events:none;z-index:6;width:100%;height:100%}
+@media (prefers-reduced-motion: reduce){.ringing #bell,.ringing #rays,#arrow,.dev.pulse{animation:none}.pop #resPop{animation:none}}
+</style>
+</head>
+<body>
+
+<!-- ======================= RIDE ======================= -->
+<div id="ride">
+  <div id="banner" aria-live="polite">
+    <h2 id="gTitle">Test your FTP</h2>
+    <p id="gText">Pick your trainer to begin.</p>
+    <div id="gClock" hidden><span id="gTimerLbl"></span><div id="gTimer"></div></div>
+  </div>
+  <div id="stage">
+    <svg id="striker" viewBox="0 0 360 800" preserveAspectRatio="xMidYMid meet" role="img" aria-label="Strongman striker">
+      <defs>
+        <pattern id="stripes" width="24" height="24" patternUnits="userSpaceOnUse" patternTransform="rotate(35)">
+          <rect width="24" height="24" fill="#f4e9df"/><rect width="12" height="24" fill="#d7263d"/>
+        </pattern>
+        <linearGradient id="poleShade" x1="0" x2="1"><stop offset="0" stop-color="#000" stop-opacity=".45"/><stop offset=".35" stop-color="#fff" stop-opacity=".18"/><stop offset=".6" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity=".5"/></linearGradient>
+        <radialGradient id="gold" cx=".35" cy=".3" r=".8"><stop offset="0" stop-color="#fff4c2"/><stop offset=".35" stop-color="#ffc23a"/><stop offset="1" stop-color="#9a6200"/></radialGradient>
+        <linearGradient id="wood" x1="0" x2="1"><stop offset="0" stop-color="#3a1d12"/><stop offset=".5" stop-color="#5c2f1c"/><stop offset="1" stop-color="#2e160d"/></linearGradient>
+        <linearGradient id="metal" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff"/><stop offset=".45" stop-color="#c9ccd3"/><stop offset="1" stop-color="#6c7079"/></linearGradient>
+        <radialGradient id="padGlowG"><stop offset="0" stop-color="#fff2b0"/><stop offset=".4" stop-color="#ffc23a" stop-opacity=".8"/><stop offset="1" stop-color="#ff5a1f" stop-opacity="0"/></radialGradient>
+        <radialGradient id="ringGlowG"><stop offset=".55" stop-color="#ffe08a" stop-opacity="0"/><stop offset=".8" stop-color="#ffe08a" stop-opacity=".75"/><stop offset="1" stop-color="#ffe08a" stop-opacity="0"/></radialGradient>
+        <filter id="blur" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="6"/></filter>
+      </defs>
+      <rect x="132" y="96" width="96" height="604" rx="6" fill="url(#wood)" stroke="#1a0a06" stroke-width="2"/>
+      <g id="ticks" font-family="Inter,sans-serif" font-size="11" fill="#e9d7cf"></g>
+      <rect x="168" y="112" width="24" height="584" fill="url(#stripes)"/>
+      <rect x="168" y="112" width="24" height="584" fill="url(#poleShade)"/>
+      <g id="ghosts"></g>
+      <g id="riser">
+        <rect x="152" y="-10" width="56" height="20" rx="5" fill="url(#metal)" stroke="#2b2b30" stroke-width="1.5"/>
+        <rect x="156" y="-6" width="48" height="4" rx="2" fill="#fff" opacity=".7"/>
+      </g>
+      <g id="arrowTag">
+        <path d="M212 0 l16 -19 h118 a8 8 0 0 1 8 8 v22 a8 8 0 0 1 -8 8 h-118 z" fill="#ffc23a" stroke="#2a1200" stroke-width="2.5" stroke-linejoin="round"/>
+        <text id="arrowTxt" x="287" y="9" text-anchor="middle" font-family="Bungee,sans-serif" font-size="27" fill="#1c0c00">0 W</text>
+        <text id="arrowSub" x="287" y="32" text-anchor="middle" font-family="Bungee,sans-serif" font-size="13" fill="#ffe08a" stroke="#000" stroke-width="3" paint-order="stroke"></text>
+      </g>
+      <g id="ring">
+        <circle id="ringGlow" r="64" fill="url(#ringGlowG)" opacity="0"/>
+        <circle r="47" fill="none" stroke="#ffc23a" stroke-width="9"/>
+        <circle r="47" fill="none" stroke="#7a4a00" stroke-width="1"/>
+        <g id="lights"></g>
+        <circle r="39" fill="#14080f" stroke="#000" stroke-width="2"/>
+        <text id="ringLabel" y="-15" text-anchor="middle" font-family="Inter,sans-serif" font-weight="700" font-size="10" fill="#ffc23a" letter-spacing=".5">FTP</text>
+        <text id="ringNum" y="14" text-anchor="middle" font-family="Bungee,sans-serif" font-size="25" fill="#fff4d6">—</text>
+      </g>
+      <g id="rays" opacity="0" stroke="#ffe08a" stroke-width="4" stroke-linecap="round"></g>
+      <g id="bell">
+        <rect x="174" y="8" width="12" height="12" rx="2" fill="#6b3d00"/>
+        <path d="M180 14 C150 14 142 44 140 70 L220 70 C218 44 210 14 180 14 Z" fill="url(#gold)" stroke="#6b3d00" stroke-width="2"/>
+        <rect x="134" y="68" width="92" height="9" rx="4" fill="#d79a12" stroke="#6b3d00" stroke-width="1.5"/>
+        <circle cx="180" cy="84" r="7" fill="#8a5600"/>
+        <path d="M158 30 C164 22 172 20 178 20" fill="none" stroke="#fff" stroke-width="3" opacity=".55" stroke-linecap="round"/>
+      </g>
+      <rect x="150" y="90" width="60" height="10" rx="3" fill="#2b1209"/>
+      <text id="ding" x="180" y="32" text-anchor="middle" font-family="Bungee,sans-serif" font-size="26" fill="#fff" stroke="#d7263d" stroke-width="1.2" paint-order="stroke">DING!</text>
+      <ellipse id="padGlow" cx="180" cy="712" rx="110" ry="34" fill="url(#padGlowG)" filter="url(#blur)" opacity="0"/>
+      <path d="M96 744 L264 744 L292 788 L68 788 Z" fill="#7a1726" stroke="#2a0710" stroke-width="2"/>
+      <path d="M96 744 L264 744 L270 754 L90 754 Z" fill="#a51f33"/>
+      <text x="180" y="777" text-anchor="middle" font-family="Bungee,sans-serif" font-size="14" fill="#ffc23a">TEST YOUR FTP</text>
+      <g id="pad">
+        <rect x="118" y="700" width="124" height="12" rx="3" fill="#3a1d12"/>
+        <rect id="padTop" x="112" y="690" width="136" height="14" rx="6" fill="#5b3a2a" stroke="#1a0a06" stroke-width="2"/>
+        <rect x="120" y="692" width="120" height="3" rx="1.5" fill="#fff" opacity=".25"/>
+      </g>
+      <rect x="104" y="714" width="152" height="30" rx="4" fill="#2b1209" stroke="#1a0a06" stroke-width="2"/>
+      <text id="padTxt" x="180" y="734" text-anchor="middle" font-family="Inter,sans-serif" font-weight="700" font-size="12" fill="#e9d7cf"></text>
+    </svg>
+    <div id="lost" hidden>Lost the trainer: reconnecting…</div>
+  </div>
+  <div id="bottom">
+    <div class="stats">
+      <div class="stat" id="ftpStat"><b id="ftpVal">—</b><span>FTP W</span></div>
+      <div class="stat" id="ppStat"><b id="ppVal">—</b><span>PP W</span></div>
+    </div>
+    <div class="ctrls">
+      <button class="btn go" id="actBtn" hidden></button>
+      <button class="btn" id="speedBtn" hidden title="Playback speed">10×</button>
+      <button class="btn" id="soundBtn" aria-pressed="true" title="Sound">🔔 On</button>
+      <button class="btn stop" id="stopBtn">Stop</button>
+    </div>
+  </div>
+</div>
+
+<!-- ======================= CONNECT ======================= -->
+<section id="connect" class="screen">
+  <div class="wrap">
+    <h1 class="logo"><small>XERT</small><span>FTP Strongman</span></h1>
+    <p class="tag">Step right up! Test your FTP!</p>
+    <p class="sub">Connect your smart trainer or power meter. Recording starts the moment it connects, and the Strongman talks you through the test: a warm-up, a steady build, five sprints, then one big effort to ring the bell.</p>
+    <div class="pick">
+      <svg id="arrow" viewBox="0 0 100 100" aria-hidden="true"><path d="M8 38 H52 V16 L94 50 L52 84 V62 H8 Z" fill="#ffc23a" stroke="#000" stroke-width="5" stroke-linejoin="round"/><path d="M14 44 H58 V30" fill="none" stroke="#fff" stroke-opacity=".6" stroke-width="4" stroke-linecap="round"/></svg>
+      <div class="devices" id="devices"></div>
+    </div>
+    <p id="connMsg" aria-live="polite"></p>
+    <div class="engine" id="engineBox"><i></i><span id="engineTxt">Loading Xert's engine…</span><button class="link" id="keyBtn">Xert key</button></div>
+  </div>
+</section>
+
+<!-- ======================= RESULT ======================= -->
+<section id="result" class="screen" hidden>
+  <div class="wrap">
+    <svg id="resSvg" viewBox="-160 -160 320 320" aria-labelledby="resA11y" role="img">
+      <title id="resA11y">Your FTP</title>
+      <g id="resPop">
+        <circle r="132" fill="#14080f" stroke="#000" stroke-width="4"/>
+        <circle r="132" fill="none" stroke="#3a2232" stroke-width="16"/>
+        <circle id="resArc" r="132" fill="none" stroke="#ffc23a" stroke-width="16" stroke-linecap="round" transform="rotate(-90)" stroke-dasharray="829.4" stroke-dashoffset="829.4"/>
+        <g id="resBulbs"></g>
+        <text y="-48" text-anchor="middle" font-family="Bungee,sans-serif" font-size="22" fill="#ffc23a">Your FTP is</text>
+        <text id="resNum" y="38" text-anchor="middle" font-size="84" fill="#fff">0</text>
+        <text y="78" text-anchor="middle" font-family="Bungee,sans-serif" font-size="22" fill="#22b8a6">watts</text>
+      </g>
+    </svg>
+    <p id="resMore"></p>
+    <p id="resNote"></p>
+    <div class="ctrls">
+      <button class="btn go" id="againBtn">Test again</button>
+      <button class="btn" id="saveBtn">Save ride (.json)</button>
+    </div>
+  </div>
+</section>
+<canvas id="confetti" hidden></canvas>
+
+<!-- ======================= SETTINGS ======================= -->
+<dialog id="keyDlg">
+  <form method="dialog" id="keyForm">
+    <h2>Xert developer key</h2>
+    <p>The test runs on Xert's engine, which needs a token. Create a developer key in Xert (Account Settings → Developer) and paste it here. It stays in this browser and is sent only to Xert. Running <code>npm start</code> with a <code>.env</code> file instead keeps the secret out of the browser.</p>
+    <label for="kId">Client key</label><input id="kId" type="text" autocomplete="off" spellcheck="false" placeholder="xk_…">
+    <label for="kSecret">Client secret</label><input id="kSecret" type="password" autocomplete="off">
+    <label class="chk"><input type="checkbox" id="kRemember"> Remember on this device</label>
+    <label for="kBase">Xert server</label><input id="kBase" type="url" spellcheck="false">
+    <p id="keyMsg" style="color:var(--hot)"></p>
+    <div class="row"><button class="btn" value="cancel">Cancel</button><button class="btn" id="kForget" type="button">Forget key</button><button class="btn go" id="kSave" type="submit" value="save">Connect</button></div>
+  </form>
+</dialog>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const SVGNS = 'http://www.w3.org/2000/svg';
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const store = { // localStorage may be missing or throw (private windows)
+  get(k) { try { return localStorage.getItem(k) ?? sessionStorage.getItem(k); } catch { return null; } },
+  set(k, v, keep) { try { (keep ? localStorage : sessionStorage).setItem(k, v); (keep ? sessionStorage : localStorage).removeItem(k); } catch {} },
+  del(k) { try { localStorage.removeItem(k); sessionStorage.removeItem(k); } catch {} },
+};
+const params = new URLSearchParams(location.search);
+let XERT = (params.get('xert') || store.get('strongman.base') || 'https://www.xertonline.com').replace(/\/$/, '');
+
+// ======================================================================================================
+// Xert engine
+// ======================================================================================================
+let xert = null, engineError = null;
+// A token: from the local server (server.mjs keeps the key in .env), else from a developer key typed into the dialog.
+async function getToken() {
+  try {
+    const r = await fetch('/api/token', { method: 'POST' });
+    if (r.ok) { const j = await r.json(); if (j.access_token) { if (j.xert) XERT = j.xert.replace(/\/$/, ''); return j.access_token; } }
+  } catch {}
+  const id = store.get('strongman.key'), secret = store.get('strongman.secret');
+  if (!id || !secret) throw Object.assign(new Error('Add your Xert developer key to start.'), { needsKey: true });
+  // credentials: 'omit': a bearer-token API; also keeps a wrong secret's 401 from opening the browser's login box.
+  const r = await fetch(`${XERT}/oauth/token`, { method: 'POST', credentials: 'omit', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'client_credentials', client_id: id, client_secret: secret }) });
+  if (r.status === 400 || r.status === 401) throw Object.assign(new Error('Xert did not accept that key and secret.'), { needsKey: true });
+  if (!r.ok) throw new Error(`Xert answered ${r.status} to the token request.`);
+  return (await r.json()).access_token;
+}
+// The engine is fetched the documented way: GET /oauth/v2/sdk with the token gives a short-lived signed URL to import.
+async function loadEngine() {
+  engineError = null; xert = null; renderEngine('Loading Xert\'s engine…');
+  try {
+    let url = params.get('engine'); // developers of the engine itself: ?engine=<url of a local xert-sdk.js build>
+    if (!url) {
+      const token = await getToken();
+      const r = await fetch(`${XERT}/oauth/v2/sdk`, { credentials: 'omit', headers: { Authorization: `Bearer ${token}` } });
+      if (!r.ok) throw new Error(`Could not get the engine (${r.status}).`);
+      url = (await r.json()).url;
+    }
+    const mod = await import(url);
+    xert = await mod.default();
+    if (!xert.WmsigEngine) throw new Error('This engine has no What\'s My Signature test.');
+    renderEngine(`Xert engine ${xert.sdk_version()} ready.`);
+  } catch (e) { engineError = e; xert = null; renderEngine(e.message); }
+  renderDevices();
+}
+function renderEngine(text) {
+  $('engineTxt').textContent = text;
+  $('engineBox').className = 'engine' + (xert ? ' ok' : engineError ? ' bad' : '');
+}
+
+// ======================================================================================================
+// Devices
+// ======================================================================================================
+const CPS = 0x1818, CPS_MEAS = 0x2a63, FTMS = 0x1826, FTMS_BIKE = 0x2ad2;
+const hasBt = !!navigator.bluetooth;
+let remembered = [];
+const icon = (d) => `<span class="ic" aria-hidden="true"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">${d}</svg></span>`;
+const IC = { bt: '<path d="M7 7l10 10-5 5V2l5 5L7 17"/>', bike: '<circle cx="5.5" cy="17" r="3.5"/><circle cx="18.5" cy="17" r="3.5"/><path d="M5.5 17l4-8h6l3 8M9.5 9L8 6h3"/>', play: '<path d="M7 4l13 8-13 8z"/>' };
+function renderDevices() {
+  const list = $('devices'); list.textContent = '';
+  const add = (cls, name, desc, ic, onClick, disabled) => {
+    const b = document.createElement('button'); b.className = `dev ${cls}`; b.disabled = !!disabled;
+    b.innerHTML = `${icon(ic)}<span><span class="nm"></span><span class="ds"></span></span>`;
+    b.querySelector('.nm').textContent = name; b.querySelector('.ds').textContent = desc; b.onclick = onClick; list.appendChild(b); return b;
+  };
+  for (const d of remembered) add('gold', d.name || 'My trainer', 'Seen before: tap to connect', IC.bt, () => startBle(d));
+  const find = add(remembered.length ? '' : 'pulse', hasBt ? 'Find my trainer' : 'No Bluetooth here',
+    hasBt ? 'Smart trainer or power meter over Bluetooth. Your browser shows the ones nearby.' : 'This browser has no Web Bluetooth. Use Chrome or Edge on a computer or Android.', IC.bt, () => startBle(null), !hasBt);
+  if (remembered.length) list.firstChild.classList.add('pulse');
+  add('teal', 'Simulated rider', xert ? 'No hardware? A virtual rider takes the test at 10× speed.' : 'Needs Xert\'s engine (see below).', IC.bike, () => startSim(), !xert);
+  add('plain', 'Watch a demo', 'A recorded test, played back. No trainer or key needed.', IC.play, () => startDemo());
+  void find;
+}
+async function loadRemembered() {
+  try { if (navigator.bluetooth?.getDevices) remembered = await navigator.bluetooth.getDevices(); } catch { remembered = []; }
+  renderDevices();
+}
+
+let bt = null; // { device, ch, w, at }
+const parseCps = (v) => v.getInt16(2, true);
+function parseFtms(v) {
+  const f = v.getUint16(0, true); let o = 2;
+  if (!(f & 1)) o += 2; if (f & 2) o += 2; if (f & 4) o += 2; if (f & 8) o += 2; if (f & 16) o += 3; if (f & 32) o += 2;
+  return f & 64 ? v.getInt16(o, true) : null;
+}
+async function connectGatt(device) {
+  const server = await device.gatt.connect();
+  let ch, parse;
+  try { ch = await (await server.getPrimaryService(CPS)).getCharacteristic(CPS_MEAS); parse = parseCps; }
+  catch { ch = await (await server.getPrimaryService(FTMS)).getCharacteristic(FTMS_BIKE); parse = parseFtms; }
+  ch.addEventListener('characteristicvaluechanged', (e) => { const w = parse(e.target.value); if (w != null && bt) { bt.w = Math.max(0, w); bt.at = performance.now(); } });
+  await ch.startNotifications();
+  return ch;
+}
+async function startBle(known) {
+  audio();
+  try {
+    const device = known || await navigator.bluetooth.requestDevice({ filters: [{ services: [CPS] }, { services: [FTMS] }], optionalServices: [CPS, FTMS] });
+    if (!(await engineReady())) return;
+    msg(`Connecting to ${device.name || 'your trainer'}…`);
+    bt = { device, w: 0, at: 0 };
+    bt.ch = await withTimeout(connectGatt(device), 15000);
+    device.addEventListener('gattserverdisconnected', onBtLost);
+    msg('');
+    begin({ kind: 'ble', name: device.name || 'Trainer' });
+  } catch (e) {
+    bt = null;
+    if (e.name === 'NotFoundError') msg(''); // closed the chooser
+    else msg(known ? `Couldn't reach ${known.name || 'it'}: is it awake? Try "Find my trainer".` : `Couldn't connect: ${e.message}`);
+  }
+}
+async function onBtLost() {
+  if (!run || run.done || !bt) return;
+  $('lost').hidden = false;
+  for (let k = 0; k < 6 && run && !run.done; k++) {
+    try { bt.ch = await withTimeout(connectGatt(bt.device), 8000); $('lost').hidden = true; return; } catch { await new Promise((r) => setTimeout(r, 2000)); }
+  }
+  $('lost').textContent = 'Lost the trainer. Press Stop to see your result.';
+}
+const withTimeout = (p, ms) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error('it took too long')), ms))]);
+const msg = (s) => { $('connMsg').textContent = s; };
+async function engineReady() {
+  if (xert) return true;
+  if (engineError?.needsKey) openKey(engineError.message);
+  else msg(engineError ? `Xert's engine isn't loaded: ${engineError.message}` : 'Still loading Xert\'s engine…');
+  return false;
+}
+
+// ======================================================================================================
+// A ride: one second at a time, through WmsigEngine (or a recording, for the demo)
+// ======================================================================================================
+let run = null;
+const WARMUP_S = 300, REST_S = 120, SPRINT_S = 5, TO_FTP_S = 120; // suggested timings (the engine only times the LTP test)
+function begin(src) {
+  run = {
+    src, t: -1, power: [], marks: [], started: Date.now(), done: false, speed: src.kind === 'ble' ? 1 : 10,
+    eng: src.kind === 'demo' ? null : new xert.WmsigEngine(), r: null, prev: null,
+    // striker state
+    effTop: 0, lastSprintEnd: null, rang: false, peakRun: false, lastRaise: -99, sprints: [], cur: null, lastPeakT: -99,
+  };
+  if (src.kind === 'sim') run.bot = makeBot();
+  $('connect').hidden = true; $('result').hidden = true;
+  $('speedBtn').hidden = src.kind === 'ble'; $('speedBtn').textContent = `${run.speed}×`;
+  $('lost').hidden = true; $('lost').textContent = 'Lost the trainer: reconnecting…';
+  disp = 0; snap = true; tickKey = '';
+  wakeLock(true);
+  schedule();
+}
+function schedule() {
+  if (!run || run.done) return;
+  const wait = 1000 / run.speed;
+  run.timer = setTimeout(() => { tick(); schedule(); }, wait);
+}
+function tick() {
+  const R = run; R.t++;
+  let p, r;
+  if (R.src.kind === 'demo') {
+    const d = R.src.data;
+    if (R.t >= d.power.length) return finish();
+    p = d.power[R.t]; r = d.rows[R.t];
+  } else {
+    p = R.src.kind === 'sim' ? R.bot.power(R) : (bt && performance.now() - bt.at < 3000 ? bt.w : 0);
+    R.eng.push(R.t, p);
+    r = R.eng.result();
+  }
+  R.power.push(Math.round(p));
+  R.prev = R.r; R.r = r;
+  onSecond(R, p, r);
+  if (R.done || !R.eng) return;
+  // the timed steps move on by themselves (the buttons move on earlier)
+  if (r.state === 'WARMUP' && r.stateTime >= WARMUP_S) return advance();
+  if (r.state === 'PEAK_TEST' && r.sprintsDone >= 5 && !r.sprinting && R.lastSprintEnd != null && R.t - R.lastSprintEnd >= TO_FTP_S) return advance();
+  if (R.src.kind === 'sim') R.bot.decide(R);
+}
+// The rider moves the test on (the buttons, or the simulated rider).
+function advance() {
+  if (!run || run.done || !run.eng) return;
+  run.eng.next(); run.marks.push(run.t);
+  const r = run.eng.result();
+  run.prev = run.r; run.r = r;
+  if (r.state === 'COOLDOWN') return finish();
+  guidance(run, r);
+}
+
+// ======================================================================================================
+// Per second: bells, striker targets, guidance, FTP / PP
+// ======================================================================================================
+const fmt = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+function onSecond(R, p, r) {
+  const prev = R.prev || r, t = R.t, st = r.state, pp = r.pp ?? 0, ppPrev = prev.pp ?? 0;
+  // a sprint starts: the pad slams, the bell moves to the best power so far
+  if (r.sprinting && !prev.sprinting) { R.effTop = ppPrev || pp; R.rang = false; R.sprints.push({ start: t, peak: 0 }); padHit = 1; thump(); }
+  if (!r.sprinting && prev.sprinting) R.lastSprintEnd = t;
+  if (r.sprinting) {
+    const s = R.sprints[R.sprints.length - 1]; if (s) s.peak = Math.max(s.peak, p);
+    if (!R.rang && pp > R.effTop) { R.rang = true; R.lastPeakT = t; ring('peak'); }
+  } else if ((st === 'TP_TEST' || st === 'COOLDOWN') && pp > ppPrev && p >= 0.8 * pp) {
+    if (!R.peakRun) { R.lastPeakT = t; ring('peak'); }
+    R.peakRun = true;
+  } else R.peakRun = false;
+  // FTP raised: a bell for each new run of raises (each time the rider gets back up to the limit)
+  const raised = r.raises > (prev.raises ?? 0) && R.prev;
+  if (raised) { if (t - R.lastRaise > 3) ring('ftp'); R.lastRaise = t; }
+  const mode = r.sprinting ? 'sprint' : st === 'WARMUP' || st === 'LTP_TEST' ? 'idle' : st === 'PEAK_TEST' ? 'rest' : 'tp';
+  const top = r.sprinting ? R.effTop : mode === 'idle' ? Math.max(2.5 * pp, 400) : Math.max(pp, 1);
+  const f = r.f == null ? null : Math.floor(r.f * 1000) / 1000; // 1 only when the engine says exactly 1 (FTP rising)
+  R.cur = { p, p5: r.power, mode, top, f, tp: r.tp, raising: raised || t - R.lastRaise < 2, st };
+  $('ftpVal').textContent = r.tp == null ? '—' : Math.round(r.tp);
+  const ppKnown = r.pp && (r.sprinting || r.sprintsDone > 0 || st === 'TP_TEST' || st === 'COOLDOWN');
+  $('ppVal').textContent = ppKnown ? Math.round(r.pp) : '—';
+  if (st === 'COOLDOWN' && prev.state !== 'COOLDOWN') return finish(); // the demo's recorded "I'm done"
+  guidance(R, r);
+}
+function guidance(R, r) {
+  const st = r.state, tp = r.tp == null ? null : Math.round(r.tp), pp = Math.round(r.pp ?? 0), c = R.cur || {};
+  let title = '', text = '', timer = '', lbl = '', go = false, act = null;
+  const sinceSprint = R.lastSprintEnd != null ? R.t - R.lastSprintEnd : r.stateTime;
+  if (st === 'WARMUP') {
+    title = 'Warm up'; text = 'Ride easy. The test starts by itself, or start it now if you\'re ready.'; lbl = 'Test starts in'; timer = fmt(Math.max(0, WARMUP_S - r.stateTime)); act = ['Start the test', advance];
+  } else if (st === 'LTP_TEST') {
+    title = r.steady ? 'Nice and steady' : 'Find your rhythm';
+    text = r.timeLeft > 180 ? 'Build up slowly to the hardest pace at which you can still talk in full sentences.' : 'Hold that talking pace steady until the clock runs out.';
+    lbl = 'Sprints in'; timer = fmt(r.timeLeft ?? 0); act = ['Skip ahead', advance];
+  } else if (st === 'PEAK_TEST') {
+    if (r.sprinting) { title = 'Go go go!'; text = R.effTop ? `Beat ${Math.round(R.effTop)} W to ring the bell!` : 'All out!'; }
+    else if (R.t - R.lastPeakT < 6) { title = `New peak! ${pp} W`; text = 'Recover, then sprint again.'; }
+    else if (r.sprintsDone >= 5) { title = 'Sprints done!'; text = 'Sprint again if you think you have more, or move on to the FTP test.'; }
+    else { title = `Sprint ${r.sprintsDone + 1} of 5`; text = r.sprintsDone ? 'Rest about 2 minutes, then go all out for 5 seconds.' : 'Five all-out 5-second sprints, about 2 minutes apart. Ring the bell!'; }
+    if (r.sprinting) { lbl = 'Sprint!'; timer = String(Math.max(1, SPRINT_S - (R.t - R.sprints[R.sprints.length - 1].start))); go = true; }
+    else if (r.sprintsDone >= 5) { lbl = 'FTP test in'; timer = fmt(Math.max(0, TO_FTP_S - sinceSprint)); }
+    else { const left = Math.max(0, REST_S - sinceSprint); lbl = left ? 'Next sprint in' : 'Sprint now!'; timer = left ? fmt(left) : 'GO!'; go = !left; }
+    act = [r.sprintsDone ? 'On to the FTP test' : 'Skip the sprints', advance];
+  } else if (st === 'TP_TEST') {
+    if (tp == null) { title = 'Sprint first'; text = 'The Strongman needs one all-out sprint before he can find your FTP.'; }
+    else if (c.raising) { title = `FTP rising: ${tp} W`; text = 'Hold on! Every second at the top pushes your FTP up.'; }
+    else if (r.stalled) { title = 'Taking a breather?'; text = `Go again above ${tp} W to push your FTP higher, or finish.`; }
+    else if (c.f >= 0.9) { title = 'Almost there!'; text = `Keep it above ${tp} W and ring the bell.`; }
+    else { title = 'Ring the bell!'; text = `Ride above ${tp} W until you can't. Ease off and go again as often as you like.`; }
+    lbl = 'FTP test time'; timer = fmt(r.stateTime);
+    act = ['I\'m done', advance];
+  }
+  $('gTitle').textContent = title; $('gText').textContent = text;
+  $('gClock').hidden = !timer; $('gTimerLbl').textContent = lbl; $('gTimer').textContent = timer; $('gTimer').classList.toggle('go', go);
+  const b = $('actBtn');
+  b.hidden = !act || R.src.kind === 'demo';
+  if (act) { b.textContent = act[0]; b.onclick = act[1]; }
+}
+
+// ======================================================================================================
+// The simulated rider (uses the SDK's RideEngine as the rider's true limit)
+// ======================================================================================================
+function makeBot() {
+  const pp = 1000, tp = 250, hie = 20, ltp = tp - hie / 0.4, truth = new xert.RideEngine(pp, tp, hie);
+  let mpa = pp, phase = 'easy', since = 0, sprintAt = 70, n = 0;
+  const noise = () => 1 + (Math.random() - 0.5) * 0.06;
+  return {
+    power(R) {
+      const r = R.r, st = r?.state ?? 'WARMUP', t = r?.stateTime ?? 0;
+      let want;
+      if (st === 'WARMUP') want = ltp * (0.4 + 0.2 * Math.min(1, t / 60)) * noise();
+      else if (st === 'LTP_TEST') want = ltp * (0.7 + 0.3 * Math.min(1, t / 300)) * noise();
+      else if (st === 'PEAK_TEST') {
+        since++;
+        if (since >= sprintAt && since < sprintAt + 5) want = pp * (n === 2 ? 1 : 0.9 + 0.06 * Math.random());
+        else { if (since === sprintAt + 5) { n++; since = 0; sprintAt = 75; } want = 0.5 * ltp * noise(); }
+      } else if (st === 'TP_TEST') {
+        since++;
+        if (phase === 'easy') { want = 0.5 * ltp * noise(); if (since > 40) { phase = 'effort'; since = 0; } }
+        else if (phase === 'effort') { want = 1.2 * tp * noise(); if (mpa <= 1.2 * tp) { phase = 'hang'; since = 0; } }
+        else if (phase === 'hang') { want = mpa; if (since > 6) { phase = 'cool'; since = 0; } }
+        else want = 0.4 * ltp * noise();
+      } else want = 0.4 * ltp;
+      const p = Math.max(0, Math.min(want, mpa));
+      truth.push(R.t, p); mpa = truth.metrics().mpa;
+      return p;
+    },
+    decide(R) {
+      const r = R.r;
+      if (r.state === 'WARMUP' && r.stateTime >= 60) advance();
+      else if (r.state === 'PEAK_TEST' && r.sprintsDone >= 5 && since > 50) { since = 0; phase = 'easy'; advance(); }
+      else if (r.state === 'TP_TEST' && phase === 'cool' && since > 30) advance();
+    },
+    delete() { truth.delete(); },
+  };
+}
+
+// ======================================================================================================
+// Demo: a recorded test (Xert's public sample rides: the engine's result for every second)
+// ======================================================================================================
+async function startDemo() {
+  audio(); msg('Loading the demo ride…');
+  try {
+    const r = await fetch(`${XERT}/sdk/v0/wmsig-samples.json`, { credentials: 'omit' });
+    if (!r.ok) throw new Error(r.status);
+    const s = (await r.json()).samples[0], cols = {};
+    for (const [k, v] of Object.entries(s.columns)) { const a = []; for (let i = 0; i < v.length; i += 2) for (let n = 0; n < v[i + 1]; n++) a.push(v[i]); cols[k] = a; }
+    const rows = s.power.map((_, i) => Object.fromEntries(Object.keys(cols).map((k) => [k, cols[k][i]])));
+    msg(''); begin({ kind: 'demo', name: 'Demo', data: { power: s.power, rows, marks: s.marks } });
+  } catch (e) { msg(`Couldn't load the demo (${e.message}). Run the page from localhost: see the README.`); }
+}
+function startSim() { audio(); if (xert) begin({ kind: 'sim', name: 'Simulated rider' }); }
+
+// ======================================================================================================
+// The striker
+// ======================================================================================================
+const Y_BOT = 688, Y_TOP = 112, PUCK = 20, RING_FRAC = 0.86, RING_R = 47, SPAN = Y_BOT - Y_TOP - PUCK;
+const fracY = (fr) => Y_BOT - PUCK / 2 - fr * SPAN;
+const RING_Y = fracY(RING_FRAC), RING_LO = (Y_BOT - PUCK / 2 - RING_Y - RING_R) / SPAN, RING_HI = (Y_BOT - PUCK / 2 - RING_Y + RING_R) / SPAN;
+// f to height: below the ring up to 0.9, through it to 0.99, the bell at 1 (a raise)
+const warp = (f) => f == null ? 0 : f < 0.9 ? f / 0.9 * RING_LO : f < 0.99 ? RING_LO + (f - 0.9) / 0.09 * (RING_HI - RING_LO) : f < 1 ? RING_HI + (f - 0.99) / 0.01 * (0.975 - RING_HI) : 1;
+$('ring').setAttribute('transform', `translate(180 ${RING_Y})`);
+for (let k = 0; k < 16; k++) { const a = k / 16 * Math.PI * 2, c = document.createElementNS(SVGNS, 'circle'); c.setAttribute('cx', (RING_R * Math.cos(a)).toFixed(1)); c.setAttribute('cy', (RING_R * Math.sin(a)).toFixed(1)); c.setAttribute('r', 3); $('lights').appendChild(c); }
+for (let k = 0; k < 12; k++) { const a = k / 12 * Math.PI * 2, l = document.createElementNS(SVGNS, 'line'); l.setAttribute('x1', 180 + 58 * Math.cos(a)); l.setAttribute('y1', 46 + 50 * Math.sin(a)); l.setAttribute('x2', 180 + 80 * Math.cos(a)); l.setAttribute('y2', 46 + 70 * Math.sin(a)); $('rays').appendChild(l); }
+const lights = [...$('lights').children];
+let disp = 0, snap = true, padHit = 0, flashUntil = 0, ringShown = null, tickKey = '';
+
+function drawTicks(kind, scale) {
+  const key = kind + Math.round(scale || 0); if (key === tickKey) return; tickKey = key;
+  const g = $('ticks'); g.textContent = '';
+  const add = (fr, label, strong) => {
+    const y = fracY(fr), l = document.createElementNS(SVGNS, 'line');
+    l.setAttribute('x1', strong ? 150 : 156); l.setAttribute('x2', 166); l.setAttribute('y1', y); l.setAttribute('y2', y);
+    l.setAttribute('stroke', strong ? '#ffc23a' : '#e9d7cf'); l.setAttribute('stroke-width', strong ? 2 : 1); g.appendChild(l);
+    if (label) { const tx = document.createElementNS(SVGNS, 'text'); tx.setAttribute('x', 146); tx.setAttribute('y', y + 4); tx.setAttribute('text-anchor', 'end'); if (strong) tx.setAttribute('fill', '#ffc23a'); tx.textContent = label; g.appendChild(tx); }
+  };
+  if (kind === 'f') { [[0, '0%'], [.25, '25%'], [.5, '50%'], [.75, '75%']].forEach(([f, s]) => add(warp(f), s)); add(warp(0.9), '', true); add(1, 'limit', true); }
+  else { const step = scale > 1200 ? 250 : scale > 500 ? 100 : 50; for (let w = 0; w < scale * 0.93; w += step) add(w / scale, String(w)); add(1, `${Math.round(scale)} W`, true); }
+}
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(100, now - last) / 1000; last = now;
+  requestAnimationFrame(frame);
+  const c = run?.cur; if (!c) return;
+  // the tag shows the current power, big: 1 s in a sprint, 5 s otherwise (steadier); the effort % under it in the FTP test
+  let target, sub = '';
+  const watts = Math.round(c.mode === 'sprint' || c.p5 == null ? c.p : c.p5);
+  if (c.mode === 'tp' && c.f != null) { target = warp(c.f); sub = `effort ${Math.round(c.f * 100)}%`; drawTicks('f'); }
+  else { target = clamp(c.p / c.top); drawTicks('w', c.top); }
+  const speedUp = Math.max(1, Math.sqrt((run?.speed ?? 1) / 2));
+  if (snap) { disp = target; snap = false; }
+  else if (target > disp) disp += (target - disp) * Math.min(1, dt * (c.mode === 'sprint' ? 30 : 10) * speedUp);
+  else disp = Math.max(target, disp - dt * (c.mode === 'sprint' || c.mode === 'rest' ? 1.4 : 0.8) * speedUp);
+  const y = fracY(disp).toFixed(1);
+  $('riser').setAttribute('transform', `translate(0 ${y})`); $('arrowTag').setAttribute('transform', `translate(0 ${y})`); $('arrowTxt').textContent = `${watts} W`; $('arrowTxt').setAttribute('font-size', watts >= 1000 ? 23 : 27); $('arrowSub').textContent = sub;
+  // pad: pressed by sprints, glowing above FTP
+  padHit *= Math.exp(-dt * 6);
+  let press = 0, glow = 0, padTxt = c.p5 != null ? `${Math.round(c.p5)} W` : '';
+  if (c.mode === 'sprint') { press = clamp((c.p / c.top - 0.3) / 0.7); glow = press; padTxt = `${Math.round(c.p)} W`; }
+  else if (c.mode === 'tp' && c.tp != null && c.p5 > c.tp) { glow = clamp((c.p5 - c.tp) / (0.35 * c.tp)); press = glow * 0.25; padTxt = `+${Math.round((c.p5 / c.tp - 1) * 100)}% over FTP`; }
+  $('pad').setAttribute('transform', `translate(0 ${(2 + 12 * Math.max(press, padHit)).toFixed(1)})`);
+  $('padGlow').setAttribute('opacity', (glow * 0.95).toFixed(2));
+  $('padTop').setAttribute('fill', glow > 0 ? `hsl(${(25 + 25 * glow).toFixed(0)} 100% ${(30 + 38 * glow).toFixed(0)}%)` : '#5b3a2a');
+  $('padTxt').textContent = padTxt;
+  // ring: PEAK during the sprints, FTP from the FTP test on
+  const r = run.r, st = c.st;
+  let label = '', num = null;
+  if (st === 'WARMUP' || st === 'LTP_TEST') { label = 'FTP'; }
+  else if (st === 'PEAK_TEST') { label = 'PEAK'; num = r.pp; }
+  else { label = 'FTP'; num = r.tp; }
+  if (num != null) { ringShown = ringShown == null ? num : ringShown + (num - ringShown) * Math.min(1, dt * 8); if (Math.abs(num - ringShown) < .5) ringShown = num; } else ringShown = null;
+  $('ringLabel').textContent = label; $('ringNum').textContent = num == null ? '—' : Math.round(ringShown);
+  const inRing = c.mode === 'tp' && c.f >= 0.9, flash = now < flashUntil || c.raising, blink = Math.floor(now / 110) % 2;
+  lights.forEach((l, k) => l.setAttribute('fill', flash ? '#fffbe6' : inRing ? ((k + blink) % 2 ? '#fff4c2' : '#ff5a1f') : (k % 2 ? '#8a5a00' : '#5e3d00')));
+  $('ringGlow').setAttribute('opacity', flash ? 1 : inRing ? 0.35 + 0.35 * blink : 0);
+  // earlier sprints' peaks, on this sprint's scale
+  $('ghosts').innerHTML = c.mode === 'sprint' || c.mode === 'rest'
+    ? run.sprints.filter((s) => s.start + 3 < run.t).slice(-5).map((s) => `<rect x="194" y="${(fracY(clamp(s.peak / c.top)) - 1.5).toFixed(1)}" width="10" height="3" rx="1.5" fill="#fff" opacity=".55"/>`).join('') : '';
+}
+requestAnimationFrame(frame);
+function ring(kind) {
+  const svg = $('striker');
+  $('ding').textContent = kind === 'peak' ? 'NEW PEAK!' : 'DING!'; $('ding').setAttribute('font-size', kind === 'peak' ? 20 : 26);
+  svg.classList.remove('ringing'); void svg.getBoundingClientRect(); svg.classList.add('ringing');
+  flashUntil = performance.now() + 500; bellSound(kind === 'peak' ? 988 : 784);
+}
+
+// ======================================================================================================
+// Sound
+// ======================================================================================================
+let ac = null, soundOn = store.get('strongman.sound') !== 'off', lastBell = 0;
+const audio = () => { if (!ac) try { ac = new (window.AudioContext || window.webkitAudioContext)(); } catch { ac = null; } if (ac?.state === 'suspended') ac.resume().catch(() => {}); };
+function bellSound(base, loud = 1) {
+  if (!soundOn || !ac || performance.now() - lastBell < 160) return; lastBell = performance.now();
+  const now = ac.currentTime;
+  for (const [r, g, d] of [[1, .32, 2.2], [2.76, .14, 1.2], [5.4, .07, .7], [.5, .1, 1.8]]) {
+    const o = ac.createOscillator(), v = ac.createGain(); o.frequency.value = base * r;
+    v.gain.setValueAtTime(0, now); v.gain.linearRampToValueAtTime(g * loud, now + .004); v.gain.exponentialRampToValueAtTime(1e-4, now + d);
+    o.connect(v).connect(ac.destination); o.start(now); o.stop(now + d + .05);
+  }
+}
+function thump() {
+  if (!soundOn || !ac) return;
+  const now = ac.currentTime, o = ac.createOscillator(), v = ac.createGain();
+  o.frequency.setValueAtTime(120, now); o.frequency.exponentialRampToValueAtTime(40, now + .18);
+  v.gain.setValueAtTime(.35, now); v.gain.exponentialRampToValueAtTime(1e-4, now + .22);
+  o.connect(v).connect(ac.destination); o.start(now); o.stop(now + .25);
+}
+const renderSound = () => { $('soundBtn').textContent = soundOn ? '🔔 On' : '🔕 Off'; $('soundBtn').setAttribute('aria-pressed', soundOn); };
+$('soundBtn').onclick = () => { soundOn = !soundOn; store.set('strongman.sound', soundOn ? 'on' : 'off', true); audio(); renderSound(); };
+renderSound();
+
+// ======================================================================================================
+// The end: "Your FTP is"
+// ======================================================================================================
+function finish() {
+  const R = run; if (!R || R.done) return;
+  R.done = true; clearTimeout(R.timer); wakeLock(false);
+  const r = R.r || {};
+  if (R.bot) R.bot.delete();
+  if (R.eng) R.eng.delete();
+  try { bt?.device?.removeEventListener('gattserverdisconnected', onBtLost); bt?.device?.gatt?.disconnect(); } catch {}
+  bt = null;
+  R.result = { pp: r.pp ?? null, ftp: r.tp ?? null, hie: r.hie ?? null, ltp: r.ltp ?? null, tpSuccess: !!r.tpSuccess, ppSkipped: !!r.ppSkipped };
+  showResult(R.result);
+}
+function showResult(res) {
+  $('result').hidden = false;
+  const ftp = res.ftp == null ? null : Math.round(res.ftp);
+  $('resMore').textContent = ftp == null ? '' : `Peak power ${Math.round(res.pp)} W`;
+  $('resNote').textContent = ftp == null ? 'No FTP yet: the test needs at least one all-out sprint and an effort above FTP.'
+    : !res.tpSuccess ? 'You never quite reached your limit, so your real FTP is higher than this. Next time hold on longer above it!'
+    : res.ppSkipped ? 'You skipped the sprints, so peak power is only what the ride showed.' : 'Step right up and beat it next time!';
+  // bulbs around the circle
+  const bulbs = $('resBulbs'); bulbs.textContent = '';
+  for (let k = 0; k < 28; k++) { const a = k / 28 * Math.PI * 2, c = document.createElementNS(SVGNS, 'circle'); c.setAttribute('cx', (150 * Math.cos(a)).toFixed(1)); c.setAttribute('cy', (150 * Math.sin(a)).toFixed(1)); c.setAttribute('r', 5); c.setAttribute('fill', '#5e3d00'); bulbs.appendChild(c); }
+  const svg = $('resSvg'); svg.classList.remove('pop'); void svg.getBoundingClientRect(); svg.classList.add('pop');
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches, t0 = performance.now(), D = reduce ? 1 : 2200, arc = $('resArc'), num = $('resNum'), list = [...bulbs.children];
+  num.textContent = ftp == null ? '?' : '0'; num.setAttribute('font-size', ftp != null && ftp >= 1000 ? 70 : 84);
+  let rang = false;
+  const anim = (now) => {
+    const k = clamp((now - t0) / D), e = 1 - (1 - k) ** 3;
+    arc.setAttribute('stroke-dashoffset', (829.4 * (1 - e)).toFixed(1));
+    if (ftp != null) num.textContent = Math.round(ftp * e);
+    const lit = Math.floor(e * list.length), chase = Math.floor(now / 90);
+    list.forEach((b, j) => b.setAttribute('fill', k < 1 ? (j < lit ? '#ffe08a' : '#5e3d00') : ((j + chase) % 3 ? '#ffe08a' : '#ff5a1f')));
+    if (k >= 1 && !rang) { rang = true; if (ftp != null) { bellSound(784, 1.4); setTimeout(() => bellSound(988, 1.2), 260); confetti(); } }
+    if (!$('result').hidden) requestAnimationFrame(anim);
+  };
+  requestAnimationFrame(anim);
+}
+function confetti() {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const cv = $('confetti'), g = cv.getContext('2d'), dpr = devicePixelRatio || 1;
+  cv.hidden = false; cv.width = innerWidth * dpr; cv.height = innerHeight * dpr; g.scale(dpr, dpr);
+  const cols = ['#ffc23a', '#d7263d', '#22b8a6', '#fff4d6', '#ff8a4c'];
+  const bits = Array.from({ length: 160 }, () => ({ x: innerWidth / 2, y: innerHeight * 0.42, vx: (Math.random() - 0.5) * 16, vy: -Math.random() * 15 - 4, s: 5 + Math.random() * 7, a: Math.random() * 6, va: (Math.random() - 0.5) * 0.4, c: cols[Math.floor(Math.random() * cols.length)] }));
+  const t0 = performance.now();
+  const step = (now) => {
+    g.clearRect(0, 0, innerWidth, innerHeight);
+    for (const b of bits) { b.vy += 0.38; b.vx *= 0.99; b.x += b.vx; b.y += b.vy; b.a += b.va; g.save(); g.translate(b.x, b.y); g.rotate(b.a); g.fillStyle = b.c; g.fillRect(-b.s / 2, -b.s / 4, b.s, b.s / 2); g.restore(); }
+    if (now - t0 < 3500) requestAnimationFrame(step); else { cv.hidden = true; g.setTransform(1, 0, 0, 1, 0, 0); }
+  };
+  requestAnimationFrame(step);
+}
+$('againBtn').onclick = () => { $('result').hidden = true; $('connect').hidden = false; run = null; resetRideScreen(); loadRemembered(); };
+$('saveBtn').onclick = () => {
+  const R = run; if (!R) return;
+  const ride = { app: 'Xert FTP Strongman', device: R.src.name, started: new Date(R.started).toISOString(), result: R.result,
+    // next() times in Unix seconds on the clock of the samples (power[i] is second i after `started`), as Xert's upload asks
+    wmsig_marks: R.marks.map((t) => Math.round(R.started / 1000) + t), power: R.power };
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(ride)], { type: 'application/json' }));
+  a.download = `ftp-strongman-${ride.started.slice(0, 16).replace(/[:T]/g, '-')}.json`; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+function resetRideScreen() {
+  $('gTitle').textContent = 'Test your FTP'; $('gText').textContent = 'Pick your trainer to begin.'; $('gClock').hidden = true;
+  $('ftpVal').textContent = '—'; $('ppVal').textContent = '—'; $('actBtn').hidden = true; $('ringNum').textContent = '—';
+}
+
+// ======================================================================================================
+// Controls, settings, start-up
+// ======================================================================================================
+$('stopBtn').onclick = () => { if (run && !run.done) finish(); else { $('connect').hidden = false; } };
+$('speedBtn').onclick = () => { if (!run) return; const s = [1, 10, 30]; run.speed = s[(s.indexOf(run.speed) + 1) % s.length]; $('speedBtn').textContent = `${run.speed}×`; clearTimeout(run.timer); schedule(); };
+let wl = null;
+async function wakeLock(on) { try { if (on && navigator.wakeLock) wl = await navigator.wakeLock.request('screen'); else { await wl?.release(); wl = null; } } catch {} }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && run && !run.done) wakeLock(true); });
+
+function openKey(text) {
+  $('kId').value = store.get('strongman.key') || ''; $('kSecret').value = '';
+  $('kRemember').checked = (() => { try { return !!localStorage.getItem('strongman.key'); } catch { return false; } })();
+  $('kBase').value = XERT; $('keyMsg').textContent = text || '';
+  $('keyDlg').showModal();
+}
+$('keyBtn').onclick = () => openKey();
+$('kForget').onclick = () => { store.del('strongman.key'); store.del('strongman.secret'); $('kId').value = ''; $('kSecret').value = ''; $('keyMsg').textContent = 'Forgotten.'; };
+$('keyForm').addEventListener('submit', (e) => {
+  if (e.submitter?.value !== 'save') return;
+  const keep = $('kRemember').checked, id = $('kId').value.trim(), secret = $('kSecret').value;
+  if (id) store.set('strongman.key', id, keep);
+  if (secret) store.set('strongman.secret', secret, keep);
+  const base = $('kBase').value.trim().replace(/\/$/, '');
+  if (base && base !== XERT) { XERT = base; store.set('strongman.base', base, true); }
+  loadEngine();
+});
+
+renderDevices();
+loadRemembered();
+loadEngine();
+</script>
+</body>
+</html>

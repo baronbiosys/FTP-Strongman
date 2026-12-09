@@ -1,0 +1,13 @@
+{
+  "name": "ftp-strongman",
+  "version": "1.0.0",
+  "description": "Xert FTP Strongman: test your FTP as a fairground strongman game, on Xert's What's My Signature engine.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
